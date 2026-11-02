@@ -6,6 +6,7 @@ on:
     branches:
       - dev
       - release
+      - vita
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -151,6 +152,48 @@ jobs:
           name: tinygo_${{ steps.version.outputs.version }}_amd64.deb
           path: /tmp/tinygo_${{ steps.version.outputs.version }}_amd64.deb
           archive: false
+
+  build-vita:
+    # Build a Vita ELF using the official Linux VitaSDK container.
+    runs-on: ubuntu-latest
+    needs: build-linux
+    container:
+      image: vitasdk/vitasdk:2026.08
+    env:
+      VITASDK: /usr/local/vitasdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Trust the mounted checkout in Git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: Download TinyGo release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: tinygo${{ needs.build-linux.outputs.version }}.linux-amd64.tar.gz
+      - name: Extract TinyGo
+        run: |
+          mkdir -p "$HOME/lib" "$HOME/go/bin"
+          tar -C "$HOME/lib" -xf tinygo${{ needs.build-linux.outputs.version }}.linux-amd64.tar.gz
+          ln -s "$HOME/lib/tinygo/bin/tinygo" "$HOME/go/bin/tinygo"
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+          echo "$VITASDK/bin" >> "$GITHUB_PATH"
+      - name: Build Vita ELF and SELF
+        run: |
+          vita_link_flags="-L${VITASDK}/arm-vita-eabi/lib -u sceIoWrite -u sceIoRead -u sceKernelGetProcessTimeWide -u sceKernelDelayThread -u sceKernelExitProcess -lSceIofilemgr_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub"
+          mkdir -p "$GITHUB_WORKSPACE/build/vita"
+          tinygo build -buildvcs=false -target=vita -ldflags="'-extldflags=$vita_link_flags'" -o "$GITHUB_WORKSPACE/build/vita/app.elf" ./testdata/vita
+          vita-elf-create "$GITHUB_WORKSPACE/build/vita/app.elf" "$GITHUB_WORKSPACE/build/vita/app.velf"
+          vita-make-fself "$GITHUB_WORKSPACE/build/vita/app.velf" "$GITHUB_WORKSPACE/build/vita/eboot.bin"
+      - name: Upload Vita build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: vita-build
+          path: build/vita/
+          if-no-files-found: error
   test-linux-build:
     # Test the binaries built in the build-linux job by running the smoke tests.
     runs-on: ubuntu-latest

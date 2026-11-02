@@ -9,6 +9,7 @@ on:
     branches:
       - dev
       - release
+      - vita
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

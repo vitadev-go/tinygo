@@ -1,0 +1,21 @@
+{
+	"llvm-target": "armv7a-none-eabihf",
+	"cpu": "cortex-a9",
+	"features": "-thumb-mode",
+	"build-tags": ["vita", "baremetal", "linux", "arm"],
+	"goos": "linux",
+	"goarch": "arm",
+	"gc": "none",
+	"scheduler": "none",
+	"linker": "ld.lld",
+	"rtlib": "compiler-rt",
+	"relocation-model": "pic",
+	"ldflags": [
+		"--emit-relocs",
+		"--gc-sections",
+		"-e", "module_start"
+	],
+	"extra-files": [
+		"src/runtime/asm_arm.S"
+	]
+}
