@@ -11,6 +11,9 @@
 	"rtlib": "compiler-rt",
 	"relocation-model": "pic",
 	"ldflags": [
+		"--image-base", "0x81000000",
+		"-z", "max-page-size=4096",
+		"--no-rosegment",
 		"--emit-relocs",
 		"--gc-sections",
 		"-e", "module_start"
