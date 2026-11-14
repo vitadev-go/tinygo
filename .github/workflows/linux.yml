@@ -183,7 +183,7 @@ jobs:
           echo "$VITASDK/bin" >> "$GITHUB_PATH"
       - name: Build Vita ELF and SELF
         run: |
-          vita_link_flags="-L${VITASDK}/arm-vita-eabi/lib -u sceIoWrite -u sceIoRead -u sceKernelGetProcessTimeWide -u sceKernelDelayThread -u sceKernelExitProcess -lSceIofilemgr_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub"
+          vita_link_flags="-L${VITASDK}/arm-vita-eabi/lib -u sceIoWrite -u sceIoRead -u sceKernelGetProcessTimeWide -u sceKernelDelayThread -u sceKernelExitProcess -u sceKernelAllocMemBlock -u sceKernelGetMemBlockBase -u sceKernelFreeMemBlock -u sceKernelGetThreadId -u sceKernelGetThreadInfo -u memcpy -u memmove -u memset -lSceIofilemgr_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceLibc_stub"
           mkdir -p "$GITHUB_WORKSPACE/build/vita"
           tinygo build -buildvcs=false -target=vita -ldflags="'-extldflags=$vita_link_flags'" -o "$GITHUB_WORKSPACE/build/vita/app.elf" ./testdata/vita
           vita-elf-create "$GITHUB_WORKSPACE/build/vita/app.elf" "$GITHUB_WORKSPACE/build/vita/app.velf"

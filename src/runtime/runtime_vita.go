@@ -41,16 +41,25 @@ func buffered() int {
 
 //export module_start
 func moduleStart(args uintptr, argp unsafe.Pointer) int32 {
+	if !initVitaGC() {
+		println("TinyGo: failed to initialize Vita memory")
+		sceKernelExitProcess(1)
+		return 1
+	}
 	run()
 	return 0
 }
 
 func ticksToNanoseconds(ticks timeUnit) int64 {
-	return int64(ticks)
+	return int64(ticks) * 1000
 }
 
 func nanosecondsToTicks(ns int64) timeUnit {
-	return timeUnit(ns)
+	ticks := ns / 1000
+	if ns > 0 && ns%1000 != 0 {
+		ticks++
+	}
+	return timeUnit(ticks)
 }
 
 func ticks() timeUnit {

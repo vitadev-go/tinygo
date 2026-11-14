@@ -5,7 +5,7 @@
 	"build-tags": ["vita", "baremetal", "linux", "arm"],
 	"goos": "linux",
 	"goarch": "arm",
-	"gc": "none",
+	"gc": "conservative",
 	"scheduler": "none",
 	"linker": "ld.lld",
 	"rtlib": "compiler-rt",
