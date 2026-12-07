@@ -5,60 +5,26 @@ package runtime
 // This file implements the Stellaris LM3S6965 Cortex-M3 chip as implemented by
 // QEMU.
 
-import (
-	"device/arm"
-	"runtime/volatile"
-	"unsafe"
-)
-
-var timestamp timeUnit
+import "device/arm"
 
 //export Reset_Handler
 func main() {
 	preinit()
+	initSysTick()
 	run()
 
 	// Signal successful exit.
 	exit(0)
 }
 
-func ticksToNanoseconds(ticks timeUnit) int64 {
-	return int64(ticks)
+// QEMU clocks the LM3S6965 at 200 MHz / (SYSDIV + 1) = 12.5 MHz from its reset RCC.
+// See ssys_calculate_system_clock in QEMU hw/arm/stellaris.c.
+func sysTickFrequency() uint32 {
+	return 12_500_000
 }
 
-func nanosecondsToTicks(ns int64) timeUnit {
-	return timeUnit(ns)
-}
-
-func sleepTicks(d timeUnit) {
-	// TODO: actually sleep here for the given time.
-	timestamp += d
-}
-
-func ticks() timeUnit {
-	return timestamp
-}
-
-// UART0 output register.
-var stdoutWrite = (*volatile.Register8)(unsafe.Pointer(uintptr(0x4000c000)))
-
-func putchar(c byte) {
-	stdoutWrite.Set(uint8(c))
-}
-
-func getchar() byte {
-	// dummy, TODO
-	return 0
-}
-
-func buffered() int {
-	// dummy, TODO
-	return 0
-}
-
-func waitForEvents() {
-	arm.Asm("wfe")
-}
+// The LM3S6965 UART0 is a PL011, see stdio_qemu.go.
+const qemuPL011 = true
 
 func abort() {
 	exit(1)

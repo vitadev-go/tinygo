@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -329,7 +330,7 @@ func sourceDir() string {
 
 // isSourceDir returns true if the directory looks like a TinyGo source directory.
 func isSourceDir(root string) bool {
-	_, err := os.Stat(filepath.Join(root, "src/runtime/internal/sys/zversion.go"))
+	_, err := os.Stat(filepath.Join(root, "src/runtime/runtime.go"))
 	if err != nil {
 		return false
 	}
@@ -373,7 +374,7 @@ func ClangResourceDir(libclang bool) string {
 		// Check whether we're running from the source directory.
 		// This typically happens when TinyGo was built using `make` as part of
 		// development.
-		llvmMajor, _, _ := strings.Cut(llvm.Version, ".")
+		llvmMajor := strconv.Itoa(llvm.VersionMajor)
 		buildResourceDir := filepath.Join(root, "llvm-build", "lib", "clang", llvmMajor)
 		if _, err := os.Stat(buildResourceDir); !errors.Is(err, fs.ErrNotExist) {
 			return buildResourceDir
@@ -396,7 +397,7 @@ func ClangResourceDir(libclang bool) string {
 // Find the Clang resource dir on this particular system.
 // Return the empty string when they aren't found.
 func findSystemClangResources(TINYGOROOT string) string {
-	llvmMajor, _, _ := strings.Cut(llvm.Version, ".")
+	llvmMajor := strconv.Itoa(llvm.VersionMajor)
 
 	switch runtime.GOOS {
 	case "linux", "android":

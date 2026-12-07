@@ -25,7 +25,7 @@ func main() {
 }
 
 func init() {
-	machine.InitSerial()
+	initStdio()
 	initLFCLK()
 	initRTC()
 }
@@ -57,22 +57,6 @@ func initRTC() {
 	nrf.RTC1.INTENSET.Set(nrf.RTC_INTENSET_OVRFLW)
 	intr.SetPriority(0xc0) // low priority
 	intr.Enable()
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
 }
 
 func sleepTicks(d timeUnit) {

@@ -5,6 +5,7 @@ package runtime
 import (
 	"device/stm32"
 	"machine"
+	_ "machine/usb/cdc"
 )
 
 /*
@@ -23,25 +24,9 @@ const HSE_STARTUP_TIMEOUT = 0x0500
 func init() {
 	initCLK()
 
-	machine.InitSerial()
+	initStdio()
 
 	initTickTimer(&machine.TIM3)
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
 }
 
 func initCLK() {

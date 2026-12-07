@@ -5,6 +5,7 @@
 package runtime
 
 import (
+	"device/riscv"
 	"device/tkey"
 	"machine"
 	"runtime/volatile"
@@ -24,26 +25,20 @@ func initPeripherals() {
 	// given an 18 MHz processor, a millisecond is about 18,000 cycles.
 	tkey.TIMER.PRESCALER.Set(18 * machine.MHz / 100000)
 
-	machine.InitSerial()
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
+	initStdio()
 }
 
 var timestamp volatile.Register32
+
+// ticksToNanoseconds converts ticks (at 18MHz) to 10 µs.
+func ticksToNanoseconds(ticks timeUnit) int64 {
+	return int64(ticks) * 10000
+}
+
+// nanosecondsToTicks converts 10 µs to ticks (at 18MHz).
+func nanosecondsToTicks(ns int64) timeUnit {
+	return timeUnit(ns / 10000)
+}
 
 // ticks returns the current value of the timer in ticks.
 func ticks() timeUnit {
@@ -59,4 +54,13 @@ func sleepTicks(d timeUnit) {
 	for tkey.TIMER.STATUS.Get() != 0 {
 	}
 	timestamp.Set(target)
+}
+
+func exit(code int) {
+	abort()
+}
+
+func abort() {
+	// Force illegal instruction to halt CPU
+	riscv.Asm("unimp")
 }

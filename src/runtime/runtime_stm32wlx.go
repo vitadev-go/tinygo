@@ -25,7 +25,7 @@ func init() {
 	initTickTimer(&machine.TIM1)
 
 	// UART init
-	machine.InitSerial()
+	initStdio()
 }
 
 func initCLK() {
@@ -95,20 +95,4 @@ func initCLK() {
 	for (stm32.RCC.CFGR.Get() & stm32.RCC_CFGR_SWS_Msk) != (stm32.RCC_CFGR_SWS_PLLR << stm32.RCC_CFGR_SWS_Pos) {
 	}
 
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
 }

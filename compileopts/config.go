@@ -19,9 +19,11 @@ import (
 
 // Go minor version range supported by TinyGo.
 const (
-	MinimumGoMinorVersion = 25
+	MinimumGoMinorVersion = 26
 	MaximumGoMinorVersion = 27
 )
+
+const MaxTypePointerDepth = 5
 
 // Library versions. Whenever an existing library is changed, this number should
 // be added/increased so that existing caches are invalidated.
@@ -30,11 +32,13 @@ const (
 // builder.Library struct but that's hard to do since we want to know the
 // library path in advance in several places).
 var libVersions = map[string]int{
-	"musl":         3,
-	"bdwgc":        4,
-	"picolibc":     2,
-	"wasmbuiltins": 1,
-	"compiler-rt":  1,
+	"musl":             3,
+	"bdwgc":            4,
+	"picolibc":         2,
+	"wasmbuiltins":     1,
+	"compiler-rt":      1,
+	"wasi-libc":        1,
+	"wasi-libc-wasip2": 1,
 }
 
 // Config keeps all configuration affecting the build in a single struct.
@@ -352,6 +356,9 @@ func (c *Config) LibraryPath(name string) string {
 	if c.ABI() != "" {
 		archname += "-" + c.ABI()
 	}
+	if c.Target.Arch != "" {
+		archname += "-" + c.Target.Arch
+	}
 	if c.Target.SoftFloat {
 		archname += "-softfloat"
 	}
@@ -370,7 +377,7 @@ func (c *Config) LibraryPath(name string) string {
 		options += "+malloc"
 	}
 	if c.TrimPath() {
-		options += "+trimpath-v1"
+		options += "+trimpath-v2"
 	}
 
 	// No precompiled library found. Determine the path name that will be used
@@ -426,13 +433,13 @@ func (c *Config) CFlags(libclang bool) []string {
 	}
 	if c.TrimPath() {
 		cflags = append(cflags,
-			"-ffile-prefix-map="+goenv.Get("TINYGOROOT")+"="+c.CSourcePath("github.com/tinygo-org/tinygo"),
-			"-ffile-prefix-map="+goenv.Get("GOCACHE")+"="+c.CSourcePath("tinygo-cache"),
+			FilePrefixMap(goenv.Get("TINYGOROOT"), c.CSourcePath("github.com/tinygo-org/tinygo")),
+			FilePrefixMap(goenv.Get("GOCACHE"), c.CSourcePath("tinygo-cache")),
 			"-fdebug-compilation-dir=.",
 			"-gno-record-command-line",
 		)
 		if resourceDir != "" {
-			cflags = append(cflags, "-ffile-prefix-map="+resourceDir+"="+c.CSourcePath("clang"))
+			cflags = append(cflags, FilePrefixMap(resourceDir, c.CSourcePath("clang")))
 		}
 	}
 	// Always emit debug information. It is optionally stripped at link time.
@@ -440,7 +447,7 @@ func (c *Config) CFlags(libclang bool) []string {
 	// Use the same optimization level as TinyGo.
 	cflags = append(cflags, "-O"+c.Options.Opt)
 	// Set the LLVM target triple.
-	cflags = append(cflags, "--target="+ClangTriple(c.Triple()))
+	cflags = append(cflags, "--target="+LLVMTriple(c.Triple()))
 	// Set the -mcpu (or similar) flag.
 	if c.Target.CPU != "" {
 		if c.GOARCH() == "amd64" || c.GOARCH() == "386" {
@@ -457,6 +464,9 @@ func (c *Config) CFlags(libclang bool) []string {
 	// Set the -mabi flag, if needed.
 	if c.ABI() != "" {
 		cflags = append(cflags, "-mabi="+c.ABI())
+	}
+	if c.Target.Arch != "" {
+		cflags = append(cflags, "-march="+c.Target.Arch)
 	}
 	return cflags
 }
@@ -483,6 +493,12 @@ func (c *Config) LibcCFlags() []string {
 			"-isystem", filepath.Join(picolibcDir, "stdio"),
 			"-D__PICOLIBC_ERRNO_FUNCTION=__errno_location",
 		}
+	case "glibc":
+		// Use the system headers that belong to the installed glibc. The
+		// gnu triple makes clang look for a GCC install, and cgo treats the
+		// warning it prints with more than one GCC version as an error.
+		// Older clang does not know this warning, so silence that too.
+		return []string{"-Wno-unknown-warning-option", "-Wno-gcc-install-dir-libstdcxx"}
 	case "musl":
 		root := goenv.Get("TINYGOROOT")
 		path := c.LibraryPath("musl")
@@ -548,6 +564,9 @@ func (c *Config) LDFlags() []string {
 	ldflags = append(ldflags, "-L", root)
 	if c.Target.LinkerScript != "" {
 		ldflags = append(ldflags, "-T", c.Target.LinkerScript)
+	}
+	if c.Target.Linker == "wasm-ld" && c.Scheduler() == "none" && c.Options.StackSize != 0 {
+		ldflags = append(ldflags, "-z", fmt.Sprintf("stack-size=%d", c.Options.StackSize))
 	}
 	ldflags = append(ldflags, c.Options.ExtLDFlags...)
 
@@ -634,6 +653,38 @@ func (c *Config) BinaryFormat(ext string) string {
 		// Use the ELF format for unrecognized file formats.
 		return "elf"
 	}
+}
+
+var firmwareOutputExtensions = []string{
+	".elf",
+	".bin",
+	".gba",
+	".nro",
+	".img",
+	".hex",
+	".uf2",
+	".zip",
+}
+
+// ValidateOutputExtension checks whether a firmware output extension is supported by the target.
+func (c *Config) ValidateOutputExtension(ext string) error {
+	supported := c.Target.FirmwareExts
+	if len(supported) == 0 || !slices.Contains(firmwareOutputExtensions, ext) || slices.Contains(supported, ext) {
+		return nil
+	}
+
+	supportedList := ""
+	switch len(supported) {
+	case 1:
+		supportedList = supported[0]
+	case 2:
+		supportedList = supported[0] + " or " + supported[1]
+	default:
+		supportedList = strings.Join(supported[:len(supported)-1], ", ") + ", or " + supported[len(supported)-1]
+	}
+
+	targetName := strings.TrimSuffix(filepath.Base(c.Options.Target), ".json")
+	return fmt.Errorf("target %s does not support firmware output extension %s; use %s", targetName, ext, supportedList)
 }
 
 // Programmer returns the flash method and OpenOCD interface name given a

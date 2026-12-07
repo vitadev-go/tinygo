@@ -10,6 +10,7 @@ import (
 const (
 	timerDivider = 2
 	nsPerTick    = 25
+	timerConfig  = esp.TIMG_T0CONFIG_EN | esp.TIMG_T0CONFIG_INCREASE | timerDivider<<esp.TIMG_T0CONFIG_DIVIDER_Pos
 )
 
 // This is the function called on startup after the flash (IROM/DROM) is
@@ -41,6 +42,12 @@ func main() {
 	// Disable super watchdog.
 	esp.LP_WDT.SWD_WPROTECT.Set(0x50D83AA1)
 	esp.LP_WDT.SWD_CONF.SetBits(1 << 30) // SWD_DISABLE bit
+
+	// Turn off the APM access filters, so DMA masters such as the WiFi MAC can
+	// reach memory. Same as pre_init() in esp-hal esp-hal/src/soc/esp32c6/mod.rs.
+	esp.HP_APM.FUNC_CTRL.Set(0)
+	esp.LP_APM.FUNC_CTRL.Set(0)
+	esp.LP_APM0.FUNC_CTRL.Set(0)
 
 	// Change CPU frequency to 160MHz from SPLL (480MHz).
 	//

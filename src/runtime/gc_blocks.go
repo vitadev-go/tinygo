@@ -38,7 +38,9 @@ import (
 	"unsafe"
 )
 
-const gcDebug = false
+const gcDebug = false        // verbose tracing, includes gcStats
+const gcStats = false        // one summary line per GC, heap growth and out of memory
+const gcDebugVerbose = false // dump heap state after every collection
 const needsStaticHeap = true
 
 // Some globals + constants for the entire GC.
@@ -92,6 +94,12 @@ const blockStateEach = 1<<blocksPerStateByte - 1
 
 // The byte value of a block where every block is a 'tail' block.
 const blockStateByteAllTails = byte(blockStateTail) * blockStateEach
+
+// stateByteHasMark reports whether any block in a state byte is marked, that
+// is, has both its head and its tail bit set.
+func stateByteHasMark(stateByte byte) bool {
+	return stateByte&(stateByte>>blocksPerStateByte) != 0
+}
 
 // String returns a human-readable version of the block state, for debugging.
 func (s blockState) String() string {
@@ -169,6 +177,23 @@ func (b gcBlock) findHead() gcBlock {
 	return b
 }
 
+// findStart returns the first block of the object whose head is b. Like
+// findHead, it skips a whole state byte of tails at a time.
+func (b gcBlock) findStart() gcBlock {
+	for b > 0 {
+		prev := b - 1
+		if prev%blocksPerStateByte == blocksPerStateByte-1 && prev.stateByte() == blockStateByteAllTails {
+			b -= blocksPerStateByte
+			continue
+		}
+		if prev.state() != blockStateTail {
+			break
+		}
+		b--
+	}
+	return b
+}
+
 func (b gcBlock) stateByte() byte {
 	return *(*uint8)(unsafe.Add(metadataStart, b/blocksPerStateByte))
 }
@@ -193,6 +218,38 @@ func (b gcBlock) setState(newState blockState) {
 	if gcAsserts && b.state() != newState {
 		runtimeFatal("gc: setState() was not successful")
 	}
+}
+
+// setBlockStates sets the blocks from start to end (exclusive) to the state
+// repeated in stateByte: 0 frees them, blockStateByteAllTails makes them tails.
+func setBlockStates(start, end gcBlock, stateByte byte) {
+	if start >= end {
+		return
+	}
+	first := uintptr(start / blocksPerStateByte)
+	last := uintptr((end - 1) / blocksPerStateByte)
+	// The blocks of the first and last state bytes that are in the range.
+	firstMask := byte(blockStateEach<<(start%blocksPerStateByte)) & blockStateEach
+	lastMask := byte(blockStateEach >> (blocksPerStateByte - 1 - (end-1)%blocksPerStateByte))
+	if first == last {
+		firstMask &= lastMask
+	}
+	setStateBits(first, firstMask, stateByte)
+	if first == last {
+		return
+	}
+	for i := first + 1; i < last; i++ {
+		*(*uint8)(unsafe.Add(metadataStart, i)) = stateByte
+	}
+	setStateBits(last, lastMask, stateByte)
+}
+
+// setStateBits sets the blocks in mask of state byte i to the state repeated
+// in stateByte.
+func setStateBits(i uintptr, mask, stateByte byte) {
+	mask |= mask << blocksPerStateByte
+	p := (*uint8)(unsafe.Add(metadataStart, i))
+	*p = *p&^mask | stateByte&mask
 }
 
 // unmark changes the state of b from blockStateMark to blockStateHead.
@@ -307,8 +364,24 @@ func popFreeRange(len uintptr) unsafe.Pointer {
 	}
 
 	if removedLen > len {
-		// Insert the leftover range.
-		insertFreeRange(unsafe.Add(ptr, len*bytesPerBlock), removedLen-len)
+		leftover := unsafe.Add(ptr, len*bytesPerBlock)
+		leftoverLen := removedLen - len
+		if leftoverLen >= len {
+			// Ranges before remDst are shorter than len and the one at remDst is
+			// longer than leftoverLen, so the leftover goes right here.
+			if gcAsserts && *remDst != nil && (*remDst).len <= leftoverLen {
+				runtimeFatal("gc: leftover range out of order")
+			}
+			newRange := (*freeRange)(leftover)
+			*newRange = freeRange{
+				len:         leftoverLen,
+				nextLen:     *remDst,
+				nextWithLen: nil,
+			}
+			*remDst = newRange
+		} else {
+			insertFreeRange(leftover, leftoverLen)
+		}
 	}
 	return ptr
 }
@@ -454,38 +527,45 @@ func alloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 			freeBytes := runGC()
 			ranGC = true
 			heapSize := uintptr(metadataStart) - heapStart
-			if freeBytes < heapSize/3 {
-				// Ensure there is at least 33% headroom.
-				// This percentage was arbitrarily chosen, and may need to
-				// be tuned in the future.
-				growHeap()
+			if freeBytes < heapSize/2 {
+				// Keep at least half the heap free, so a program can allocate
+				// about as much as its live data between collections.
+				if growHeap() && (gcStats || gcDebug) {
+					print("gc: grew heap=", uint(heapEnd-heapStart), "\n")
+				}
 			}
 			continue
 		}
 
 		if gcDebug && !grewHeap {
 			println("grow heap for request:", uint(neededBlocks))
-			dumpFreeRangeCounts()
+		}
+		if gcDebugVerbose && !grewHeap {
+			freeRangeStats(true)
 		}
 		if growHeap() {
 			grewHeap = true
+			if gcStats || gcDebug {
+				print("gc: grew heap=", uint(heapEnd-heapStart), "\n")
+			}
 			continue
 		}
 
 		// Unfortunately the heap could not be increased. This
 		// happens on baremetal systems for example (where all
 		// available RAM has already been dedicated to the heap).
+		if gcStats || gcDebug {
+			free, largest := freeRangeStats(false)
+			print("gc: oom need=", uint(neededBlocks), " free=", uint(free), " largest=", uint(largest), "\n")
+		}
 		runtimeFatal("out of memory")
 	}
 
 	// Set the block states.
 	block := blockFromAddr(uintptr(pointer))
-	i := block + gcBlock(neededBlocks) - 1
-	i.setState(blockStateHead)
-	for i != block {
-		i--
-		i.setState(blockStateTail)
-	}
+	head := block + gcBlock(neededBlocks) - 1
+	setBlockStates(block, head, blockStateByteAllTails)
+	head.setState(blockStateHead)
 
 	// Create the object header.
 	size -= unsafe.Sizeof(objHeader{})
@@ -544,11 +624,8 @@ func free(ptr unsafe.Pointer) {
 		runtimeFatal("free: invalid pointer")
 	}
 
-	allocationStart := firstBlock
-	for allocationStart != 0 && (allocationStart-1).state() == blockStateTail {
-		allocationStart--
-	}
-	if allocationStart != firstBlock {
+	// ptr must be the start of the object, so the block before it is no tail.
+	if firstBlock != 0 && (firstBlock-1).state() == blockStateTail {
 		gcLock.Unlock()
 		runtimeFatal("free: invalid pointer")
 	}
@@ -559,9 +636,7 @@ func free(ptr unsafe.Pointer) {
 		gcLock.Unlock()
 		runtimeFatal("free: invalid pointer")
 	}
-	for block := firstBlock; block <= lastBlock; block++ {
-		block.free()
-	}
+	setBlockStates(firstBlock, lastBlock+1, 0)
 	insertFreeRange(firstBlock.pointer(), uintptr(lastBlock-firstBlock+1))
 	gcLock.Unlock()
 }
@@ -575,9 +650,7 @@ func freeTaskStack(addr uintptr) {
 		runtimeFatal("gc: freeing pointer inside allocation")
 	}
 	lastBlock := firstBlock.findHead()
-	for block := firstBlock; block <= lastBlock; block++ {
-		block.free()
-	}
+	setBlockStates(firstBlock, lastBlock+1, 0)
 	insertFreeRange(ptr, uintptr(lastBlock-firstBlock+1))
 	gcLock.Unlock()
 }
@@ -653,8 +726,7 @@ func runGC() (freeBytes uintptr) {
 	// the next collection cycle. This also rebuilds the free ranges list.
 	freeBytes = sweep()
 
-	// Show how much has been sweeped, for debugging.
-	if gcDebug {
+	if gcDebugVerbose {
 		dumpHeap()
 	}
 
@@ -662,6 +734,15 @@ func runGC() (freeBytes uintptr) {
 	// collections triggered by an allocation are counted too. Every caller
 	// holds gcLock, the same lock ReadMemStats reads it under.
 	gcNumGC++
+
+	if gcStats || gcDebug {
+		free, largest := freeRangeStats(false)
+		print("gc: n=", gcNumGC, " free=", uint(free), " largest=", uint(largest))
+		if free != 0 {
+			print(" frag=", fragmentation(free, largest))
+		}
+		println()
+	}
 
 	return
 }
@@ -692,6 +773,9 @@ func scanConservative(addr, len uintptr) {
 	for len >= unsafe.Sizeof(addr) {
 		root := *(*uintptr)(unsafe.Pointer(addr))
 		markRoot(addr, root)
+		if gcScanSwapped {
+			markRoot(addr, root<<8|root>>8)
+		}
 
 		addr += unsafe.Alignof(addr)
 		len -= unsafe.Alignof(addr)
@@ -702,6 +786,25 @@ func markCurrentGoroutineStack(sp uintptr) {
 	// This could be optimized by only marking the stack area that's currently
 	// in use.
 	markRoot(0, sp)
+}
+
+// stackBodySize rounds size up to the size that alloc really provides. The last
+// word of such an object sits right before its header.
+func stackBodySize(size uintptr) uintptr {
+	header := unsafe.Sizeof(objHeader{})
+	return (size+header+bytesPerBlock-1)&^(bytesPerBlock-1) - header
+}
+
+// markLiveStack scans the live part of the current goroutine stack now, before
+// later calls on this stack overwrite the registers pushed by scanCurrentStack.
+func markLiveStack(sp uintptr) {
+	if isOnHeap(sp) {
+		last := blockFromAddr(sp).findHead()
+		end := last.address() + bytesPerBlock - unsafe.Sizeof(objHeader{})
+		if end > sp {
+			scanConservative(sp, end-sp)
+		}
+	}
 }
 
 // finishMark finishes the marking process by scanning all heap objects on scanList.
@@ -719,6 +822,10 @@ func finishMark() {
 			// This object doesn't contain any pointers.
 			// This is a fast path for objects like make([]int, 4096).
 			// It skips the length calculation.
+			if obj.layout.isStack() {
+				// A goroutine stack, of which only parts are roots.
+				stackReached(uintptr(unsafe.Pointer(obj)))
+			}
 			continue
 		}
 
@@ -727,10 +834,7 @@ func finishMark() {
 		lastBlock := blockFromAddr(uintptr(unsafe.Pointer(obj)))
 
 		// Find the first block in the allocation.
-		firstBlock := lastBlock
-		for firstBlock > 0 && (firstBlock-1).state() == blockStateTail {
-			firstBlock--
-		}
+		firstBlock := lastBlock.findStart()
 
 		// Compute the size of the allocation.
 		bodySize := uintptr(lastBlock-firstBlock)*bytesPerBlock + (bytesPerBlock - unsafe.Sizeof(objHeader{}))
@@ -784,9 +888,21 @@ func sweep() uintptr {
 	var freeBlocks uintptr
 	for {
 		// Scan backwards until we find a marked head.
-		// Free the blocks as we go.
+		// Free the blocks as we go, a whole state byte at a time if it holds
+		// no marked block.
 		freeEnd := block
-		for block > 0 && (block-1).state() != blockStateMark {
+		for block > 0 {
+			if block%blocksPerStateByte == 0 {
+				p := (*uint8)(unsafe.Add(metadataStart, (block-1)/blocksPerStateByte))
+				if !stateByteHasMark(*p) {
+					*p = 0
+					block -= blocksPerStateByte
+					continue
+				}
+			}
+			if (block - 1).state() == blockStateMark {
+				break
+			}
 			block--
 			block.free()
 		}
@@ -810,27 +926,42 @@ func sweep() uintptr {
 		}
 
 		// Skip the tail.
-		for block > 0 && (block-1).state() == blockStateTail {
-			block--
-		}
+		block = block.findStart()
 	}
 
-	if gcDebug {
+	if gcDebugVerbose {
 		println("free ranges after sweep:")
-		dumpFreeRangeCounts()
+		freeRangeStats(true)
 	}
 
 	return freeBlocks * bytesPerBlock
 }
 
-func dumpFreeRangeCounts() {
+// freeRangeStats returns the total number of free blocks and the length of the
+// longest free range. If dump is set it also prints each range length with its
+// count, and the fragmentation.
+func freeRangeStats(dump bool) (free, largest uintptr) {
 	for rangeWithLength := freeRanges; rangeWithLength != nil; rangeWithLength = rangeWithLength.nextLen {
-		totalRanges := uintptr(1)
+		count := uintptr(1)
 		for nextWithLen := rangeWithLength.nextWithLen; nextWithLen != nil; nextWithLen = nextWithLen.next {
-			totalRanges++
+			count++
 		}
-		println("-", uint(rangeWithLength.len), "x", uint(totalRanges))
+		if dump {
+			println("-", uint(rangeWithLength.len), "x", uint(count))
+		}
+		free += rangeWithLength.len * count
+		largest = rangeWithLength.len
 	}
+	if dump && free != 0 {
+		println("fragmentation:", fragmentation(free, largest), "%")
+	}
+	return
+}
+
+// fragmentation returns the percentage of free blocks outside the longest
+// free range.
+func fragmentation(free, largest uintptr) uint {
+	return uint(100 - largest*100/free)
 }
 
 // dumpHeap can be used for debugging purposes. It dumps the state of each heap
@@ -975,3 +1106,6 @@ func SetFinalizer(obj interface{}, finalizer interface{}) {
 
 	registerFinalizer(uintptr(objPtr), finalizer)
 }
+
+// poolGCCount is the number of collections so far, for sync.Pool.
+func poolGCCount() uint32 { return gcNumGC }

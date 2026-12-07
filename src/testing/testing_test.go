@@ -25,6 +25,35 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestArtifactDir(t *testing.T) {
+	if runtime.GOOS == "wasip1" || runtime.GOOS == "wasip2" {
+		t.Log("Skipping.  TODO: implement RemoveAll for wasi")
+		return
+	}
+
+	parent := t.ArtifactDir()
+	var dir string
+	t.Run("child", func(t *testing.T) {
+		var tb testing.TB = t
+		dir = tb.ArtifactDir()
+		if got := tb.ArtifactDir(); got != dir {
+			t.Fatalf("ArtifactDir() = %q; want %q", got, dir)
+		}
+		if dir == parent || filepath.Dir(dir) == parent {
+			t.Fatalf("child artifact directory %q is inside %q", dir, parent)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "output"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("child artifact directory after cleanup: %v", err)
+	}
+	if _, err := os.Stat(parent); err != nil {
+		t.Errorf("parent artifact directory after child cleanup: %v", err)
+	}
+}
+
 func TestTempDirInCleanup(t *testing.T) {
 	if runtime.GOOS == "wasip1" || runtime.GOOS == "wasip2" {
 		t.Log("Skipping.  TODO: implement RemoveAll for wasi")
@@ -50,6 +79,11 @@ func TestTempDirInCleanup(t *testing.T) {
 }
 
 func TestTempDirInBenchmark(t *testing.T) {
+	if runtime.GOOS == "wasip1" || runtime.GOOS == "wasip2" {
+		t.Log("Skipping.  TODO: implement RemoveAll for wasi")
+		return
+	}
+
 	testing.Benchmark(func(b *testing.B) {
 		if !b.Run("test", func(b *testing.B) {
 			// Add a loop so that the test won't fail. See issue 38677.
@@ -172,12 +206,24 @@ func TestSetenv(t *testing.T) {
 	}
 
 	for _, test := range tests {
+		originalValue, originalExists := os.LookupEnv(test.key)
+		key := test.key
+		t.Cleanup(func() {
+			if originalExists {
+				if err := os.Setenv(key, originalValue); err != nil {
+					t.Errorf("unable to restore environment: %v", err)
+				}
+			} else if err := os.Unsetenv(key); err != nil {
+				t.Errorf("unable to restore environment: %v", err)
+			}
+		})
+
 		if test.initialValueExists {
 			if err := os.Setenv(test.key, test.initialValue); err != nil {
 				t.Fatalf("unable to set env: got %v", err)
 			}
-		} else {
-			os.Unsetenv(test.key)
+		} else if err := os.Unsetenv(test.key); err != nil {
+			t.Fatalf("unable to unset env: got %v", err)
 		}
 
 		t.Run(test.name, func(t *testing.T) {

@@ -5,7 +5,6 @@ package runtime
 import (
 	"device/arm"
 	"device/nxp"
-	"machine"
 
 	_ "machine/usb/cdc"
 	"math/bits"
@@ -113,7 +112,7 @@ func initPeripherals() {
 func init() {
 	// InitSerial must run from a package init function, after the heap is
 	// initialized. With -serial usb it allocates for the USB stack.
-	machine.InitSerial()
+	initStdio()
 }
 
 func initPins() {
@@ -122,30 +121,6 @@ func initPins() {
 	nxp.IOMUXC_GPR.GPR27.Set(0xFFFFFFFF)
 	nxp.IOMUXC_GPR.GPR28.Set(0xFFFFFFFF)
 	nxp.IOMUXC_GPR.GPR29.Set(0xFFFFFFFF)
-}
-
-func putchar(c byte) {
-	// Drop early output so a print from a fault handler before InitSerial
-	// does not cause a second fault.
-	if !serialReady() {
-		return
-	}
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for !serialReady() || machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	if !serialReady() {
-		return 0
-	}
-	return machine.Serial.Buffered()
 }
 
 func exit(code int) {

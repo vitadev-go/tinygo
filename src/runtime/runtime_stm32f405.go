@@ -5,6 +5,7 @@ package runtime
 import (
 	"device/stm32"
 	"machine"
+	_ "machine/usb/cdc"
 )
 
 const (
@@ -63,7 +64,7 @@ func init() {
 	initOSC() // configure oscillators
 	initCLK()
 
-	initCOM()
+	initStdio()
 
 	initTickTimer(&machine.TIM3)
 }
@@ -151,26 +152,4 @@ func initCLK() {
 
 	// enable the CCM RAM clock
 	stm32.RCC.AHB1ENR.SetBits(CLK_CCM_RAM)
-}
-
-func initCOM() {
-	if machine.NUM_UART_INTERFACES > 0 {
-		machine.InitSerial()
-	}
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
 }

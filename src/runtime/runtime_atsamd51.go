@@ -5,7 +5,6 @@ package runtime
 import (
 	"device/arm"
 	"device/sam"
-	"machine"
 	_ "machine/usb/cdc"
 	"runtime/interrupt"
 	"runtime/volatile"
@@ -27,23 +26,7 @@ func init() {
 	initADCClock()
 	enableCache()
 
-	machine.InitSerial()
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
+	initStdio()
 }
 
 func initClocks() {

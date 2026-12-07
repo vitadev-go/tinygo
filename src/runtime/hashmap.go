@@ -33,7 +33,6 @@ type hashmapTypeInfo struct {
 	bucketLayout unsafe.Pointer
 }
 
-//go:inline
 func hashmapType(m *hashmap) *hashmapTypeInfo {
 	return m.typeInfo
 }
@@ -65,23 +64,17 @@ const hashmapBucketHeaderSize = (unsafe.Sizeof(hashmapBucket{}) + 7) &^ 7
 
 // hashmapKeySlotSize returns the size of a key slot in the bucket. For indirect
 // keys, this is the pointer size; otherwise the actual key size.
-//
-//go:inline
 func hashmapKeySlotSize(m *hashmap) uintptr {
 	return m.keySlotSize
 }
 
 // hashmapValueSlotSize returns the size of a value slot in the bucket.
-//
-//go:inline
 func hashmapValueSlotSize(m *hashmap) uintptr {
 	return m.valueSlotSize
 }
 
 // hashmapSlotKeyData returns a pointer to the actual key data for a given slot.
 // For indirect keys, the slot contains a pointer that must be dereferenced.
-//
-//go:inline
 func hashmapSlotKeyData(m *hashmap, slotKey unsafe.Pointer) unsafe.Pointer {
 	if m.flags&hashmapFlagIndirectKey != 0 {
 		return *(*unsafe.Pointer)(slotKey)
@@ -90,8 +83,6 @@ func hashmapSlotKeyData(m *hashmap, slotKey unsafe.Pointer) unsafe.Pointer {
 }
 
 // hashmapSlotValueData returns a pointer to the actual value data for a given slot.
-//
-//go:inline
 func hashmapSlotValueData(m *hashmap, slotValue unsafe.Pointer) unsafe.Pointer {
 	if m.flags&hashmapFlagIndirectValue != 0 {
 		return *(*unsafe.Pointer)(slotValue)
@@ -246,8 +237,6 @@ func hashmapOverLoadFactor(n uintptr, bucketBits uint8) bool {
 
 // Return the number of entries in this hashmap, called from the len builtin.
 // A nil hashmap is defined as having length 0.
-//
-//go:inline
 func hashmapLen(m *hashmap) int {
 	if m == nil {
 		return 0
@@ -255,32 +244,27 @@ func hashmapLen(m *hashmap) int {
 	return int(m.count)
 }
 
-//go:inline
 func hashmapBucketSize(m *hashmap) uintptr {
 	return hashmapBucketHeaderSize + hashmapKeySlotSize(m)*8 + hashmapValueSlotSize(m)*8
 }
 
-//go:inline
 func hashmapBucketAddr(m *hashmap, buckets unsafe.Pointer, n uintptr) *hashmapBucket {
 	bucketSize := hashmapBucketSize(m)
 	bucket := (*hashmapBucket)(unsafe.Add(buckets, bucketSize*n))
 	return bucket
 }
 
-//go:inline
 func hashmapBucketAddrForHash(m *hashmap, hash uint32) *hashmapBucket {
 	numBuckets := uintptr(1) << m.bucketBits
 	bucketNumber := (uintptr(hash) & (numBuckets - 1))
 	return hashmapBucketAddr(m, m.buckets, bucketNumber)
 }
 
-//go:inline
 func hashmapSlotKey(m *hashmap, bucket *hashmapBucket, slot uint8) unsafe.Pointer {
 	slotKeyOffset := hashmapBucketHeaderSize + hashmapKeySlotSize(m)*uintptr(slot)
 	return unsafe.Add(unsafe.Pointer(bucket), slotKeyOffset)
 }
 
-//go:inline
 func hashmapSlotValue(m *hashmap, bucket *hashmapBucket, slot uint8) unsafe.Pointer {
 	slotValueOffset := hashmapBucketHeaderSize + hashmapKeySlotSize(m)*8 + hashmapValueSlotSize(m)*uintptr(slot)
 	return unsafe.Add(unsafe.Pointer(bucket), slotValueOffset)
@@ -342,8 +326,6 @@ func hashmapSet(m *hashmap, key unsafe.Pointer, value unsafe.Pointer, hash uint3
 // hashmapStoreKey stores a key into a bucket slot, allocating backing storage
 // if the key is indirect (first insert) or copying into it (shouldn't happen
 // for keys, but handles it correctly).
-//
-//go:inline
 func hashmapStoreKey(m *hashmap, slotKey, key unsafe.Pointer) {
 	if m.flags&hashmapFlagIndirectKey != 0 {
 		p := alloc(m.keySize, hashmapType(m).keyLayout)
@@ -357,8 +339,6 @@ func hashmapStoreKey(m *hashmap, slotKey, key unsafe.Pointer) {
 // hashmapStoreValue stores a value into a bucket slot. For indirect values,
 // it allocates backing storage on first insert or copies into the existing
 // backing on overwrite.
-//
-//go:inline
 func hashmapStoreValue(m *hashmap, slotValue, value unsafe.Pointer) {
 	if m.flags&hashmapFlagIndirectValue != 0 {
 		p := *(*unsafe.Pointer)(slotValue)
@@ -415,15 +395,19 @@ func hashmapCopy(m *hashmap, sizeBits uint8) hashmap {
 	bucketBufSize := hashmapBucketSize(m)
 	n.buckets = alloc(bucketBufSize*numBuckets, hashmapType(m).bucketLayout)
 
-	// use a hashmap iterator to go through the old map
-	var it hashmapIterator
-
-	var key = alloc(m.keySize, hashmapType(m).keyLayout)
-	var value = alloc(m.valueSize, hashmapType(m).valueLayout)
-
-	for hashmapNext(m, &it, key, value) {
-		h := n.keyHash(key, uintptr(n.keySize), n.seed)
-		hashmapSet(&n, key, value, h)
+	oldNumBuckets := uintptr(1) << m.bucketBits
+	for i := range oldNumBuckets {
+		for b := hashmapBucketAddr(m, m.buckets, i); b != nil; b = b.next {
+			for j := range uint8(8) {
+				if b.tophash[j] == 0 {
+					continue
+				}
+				key := hashmapSlotKeyData(m, hashmapSlotKey(m, b, j))
+				value := hashmapSlotValueData(m, hashmapSlotValue(m, b, j))
+				h := n.keyHash(key, uintptr(n.keySize), n.seed)
+				hashmapSet(&n, key, value, h)
+			}
+		}
 	}
 
 	return n
@@ -707,7 +691,7 @@ func hashmapMakeReflect(keySize, valueSize, sizeHint uintptr, typeInfo, keyType 
 func rawToInterface(t *reflectlite.RawType, ptr unsafe.Pointer) interface{} {
 	var val unsafe.Pointer
 	if t.Size() <= unsafe.Sizeof(uintptr(0)) {
-		val = reflectliteLoadSmallValue(ptr, t.Size())
+		val = reflectliteLoadInlineValue(ptr, t)
 	} else {
 		val = ptr
 	}
@@ -715,8 +699,8 @@ func rawToInterface(t *reflectlite.RawType, ptr unsafe.Pointer) interface{} {
 	return *(*interface{})(unsafe.Pointer(&i))
 }
 
-//go:linkname reflectliteLoadSmallValue internal/reflectlite.loadSmallValue
-func reflectliteLoadSmallValue(ptr unsafe.Pointer, size uintptr) unsafe.Pointer
+//go:linkname reflectliteLoadInlineValue internal/reflectlite.loadInlineValue
+func reflectliteLoadInlineValue(ptr unsafe.Pointer, t *reflectlite.RawType) unsafe.Pointer
 
 // Hashmap with string keys (a common case).
 
@@ -770,6 +754,10 @@ func hashmapStringDelete(m *hashmap, key string) {
 func valueInterfaceUnsafe(v reflectlite.Value) interface{}
 
 func hashmapFloat32Hash(ptr unsafe.Pointer, seed uintptr) uint32 {
+	if f := *(*float32)(ptr); f != f {
+		// NaN is never equal to itself, so give each one a random hash, as Go does.
+		return fastrand()
+	}
 	f := *(*uint32)(ptr)
 	if f == 0x80000000 {
 		// convert -0 to 0 for hashing
@@ -779,6 +767,10 @@ func hashmapFloat32Hash(ptr unsafe.Pointer, seed uintptr) uint32 {
 }
 
 func hashmapFloat64Hash(ptr unsafe.Pointer, seed uintptr) uint32 {
+	if f := *(*float64)(ptr); f != f {
+		// NaN is never equal to itself, so give each one a random hash, as Go does.
+		return fastrand()
+	}
 	f := *(*uint64)(ptr)
 	if f == 0x8000000000000000 {
 		// convert -0 to 0 for hashing
@@ -791,6 +783,9 @@ func hashmapInterfaceHash(itf interface{}, seed uintptr) uint32 {
 	x := reflectlite.ValueOf(itf)
 	if x.RawType() == nil {
 		return 0 // nil interface
+	}
+	if !x.RawType().Comparable() {
+		panicUnhashable(x.RawType())
 	}
 
 	value := (*_interface)(unsafe.Pointer(&itf)).value
@@ -840,9 +835,13 @@ func hashmapInterfaceHash(itf interface{}, seed uintptr) uint32 {
 		}
 		return hash
 	default:
-		runtimePanic(errUncomparable)
+		panicUnhashable(x.RawType())
 		return 0 // unreachable
 	}
+}
+
+func panicUnhashable(t *reflectlite.RawType) {
+	runtimePanic(plainError(runtimeErrorPrefix + "hash of unhashable type " + t.String()))
 }
 
 func hashmapInterfacePtrHash(iptr unsafe.Pointer, size uintptr, seed uintptr) uint32 {

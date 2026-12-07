@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"machine"
+	"machine/watchdog"
 	"time"
 )
 
@@ -10,16 +11,18 @@ func main() {
 	//sleep for 2 secs for console
 	time.Sleep(2 * time.Second)
 
-	config := machine.WatchdogConfig{
+	println("reset reason:", machine.ResetReason().String())
+
+	config := watchdog.Config{
 		TimeoutMillis: 1000,
 	}
 
 	println("configuring watchdog for max 1 second updates")
-	machine.Watchdog.Configure(config)
+	watchdog.Configure(config)
 
 	// From this point the watchdog is running and Update must be
 	// called periodically, per the config
-	machine.Watchdog.Start()
+	watchdog.Start()
 
 	// This loop should complete because watchdog update is called
 	// every 100ms.
@@ -27,7 +30,7 @@ func main() {
 	println("updating watchdog for 3 seconds")
 	for i := 0; i < 30; i++ {
 		time.Sleep(100 * time.Millisecond)
-		machine.Watchdog.Update()
+		watchdog.Update()
 		fmt.Printf("alive @ %v\n", time.Now().Sub(start))
 	}
 

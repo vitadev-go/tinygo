@@ -33,8 +33,8 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/tinygo-org/tinygo/compileopts"
 	"github.com/tinygo-org/tinygo/compiler"
-	"github.com/tinygo-org/tinygo/compiler/llvmutil"
 	"github.com/tinygo-org/tinygo/goenv"
+	"github.com/tinygo-org/tinygo/internal/llvmutil"
 	"github.com/tinygo-org/tinygo/interp"
 	"github.com/tinygo-org/tinygo/loader"
 	"github.com/tinygo-org/tinygo/stacksize"
@@ -103,15 +103,25 @@ type packageAction struct {
 // Build performs a single package to executable Go build. It takes in a package
 // name, an output path, and set of compile options and from that it manages the
 // whole compilation process.
+// The configuration must have a semaphore with positive capacity.
 //
 // The error value may be of type *MultiError. Callers will likely want to check
 // for this case and print such errors individually.
-func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildResult, error) {
+func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (*BuildResult, error) {
+	sema := config.Options.Semaphore
+	if cap(sema) == 0 {
+		return nil, errors.New("cannot run 0 jobs at a time")
+	}
+
+	if err := config.ValidateOutputExtension(filepath.Ext(outpath)); err != nil {
+		return nil, err
+	}
+
 	// Read the build ID of the tinygo binary.
 	// Used as a cache key for package builds.
 	compilerBuildID, err := ReadBuildID()
 	if err != nil {
-		return BuildResult{}, err
+		return nil, err
 	}
 
 	if config.Options.Work {
@@ -166,36 +176,49 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 		var unlock func()
 		libcJob, unlock, err := libMusl.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		libcDependencies = append(libcDependencies, dummyCompileJob(filepath.Join(filepath.Dir(libcJob.result), "crt1.o")))
 		libcDependencies = append(libcDependencies, libcJob)
+	case "glibc":
+		libDir, err := compileopts.GlibcLibDir(config.GOARCH())
+		if err != nil {
+			return nil, err
+		}
+		libcDependencies = append(libcDependencies, glibcStartupJobs(libDir)...)
 	case "picolibc":
 		libcJob, unlock, err := libPicolibc.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		libcDependencies = append(libcDependencies, libcJob)
 	case "wasi-libc":
-		libcJob, unlock, err := libWasiLibc.load(config, tmpdir)
+		lib := libWasiLibc
+		if slices.Contains(config.BuildTags(), "wasip2") {
+			if llvm.VersionMajor < 22 {
+				return nil, fmt.Errorf("target wasip2 requires clang 22 or newer, but TinyGo uses LLVM %s", llvm.Version)
+			}
+			lib = libWasiLibcWasip2
+		}
+		libcJob, unlock, err := lib.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		libcDependencies = append(libcDependencies, libcJob)
 	case "wasmbuiltins":
 		libcJob, unlock, err := libWasmBuiltins.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		libcDependencies = append(libcDependencies, libcJob)
 	case "mingw-w64":
 		libcJob, unlock, err := libMinGW.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		libcDependencies = append(libcDependencies, libcJob)
@@ -203,7 +226,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	case "":
 		// no library specified, so nothing to do
 	default:
-		return BuildResult{}, fmt.Errorf("unknown libc: %s", config.Target.Libc)
+		return nil, fmt.Errorf("unknown libc: %s", config.Target.Libc)
 	}
 
 	optLevel, speedLevel, sizeLevel := config.OptLevel()
@@ -226,7 +249,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 		DefaultStackSize:   config.StackSize(),
 		MaxStackAlloc:      config.MaxStackAlloc(),
 		NeedsStackObjects:  config.NeedsStackObjects(),
-		Debug:              !config.Options.SkipDWARF, // emit DWARF except when -internal-nodwarf is passed
+		Debug:              config.Debug() && !config.Options.SkipDWARF, // emit DWARF unless -no-debug or -internal-nodwarf is passed
 		Nobounds:           config.Options.Nobounds,
 		PanicStrategy:      config.PanicStrategy(),
 		PanicUnwind:        config.PanicUnwind(),
@@ -237,7 +260,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	// address spaces, etc).
 	machine, err := compiler.NewTargetMachine(compilerConfig)
 	if err != nil {
-		return BuildResult{}, err
+		return nil, err
 	}
 	defer machine.Dispose()
 
@@ -246,9 +269,12 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 		Sizes: compiler.Sizes(machine),
 	})
 	if err != nil {
-		return BuildResult{}, err
+		return nil, err
 	}
-	result := BuildResult{
+	if _, ok := globalValues["runtime"]["godebugDefault"]; !ok {
+		globalValues["runtime"]["godebugDefault"] = lprogram.MainPkg().DefaultGODEBUG
+	}
+	result := &BuildResult{
 		ModuleRoot: lprogram.MainPkg().Module.Dir,
 		MainDir:    lprogram.MainPkg().Dir,
 		ImportPath: lprogram.MainPkg().ImportPath,
@@ -259,7 +285,11 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	}
 	err = lprogram.Parse()
 	if err != nil {
-		return result, err
+		return nil, err
+	}
+	if config.TestConfig.CompileTestBinary && !strings.HasSuffix(result.ImportPath, ".test") {
+		// Validate the package even when there is no test binary to build.
+		return result, &loader.NoTestFilesError{ImportPath: result.ImportPath}
 	}
 
 	// Embed module build information so runtime/debug.ReadBuildInfo() works,
@@ -272,7 +302,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	if _, overridden := globalValues["runtime/debug"]["modinfo"]; !overridden {
 		mi, err := moduleBuildInfo(lprogram, config.Options.BuildVCS)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 		if mi != "" {
 			if globalValues["runtime/debug"] == nil {
@@ -373,7 +403,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 		for _, imported := range pkg.Pkg.Imports() {
 			job, ok := packageActionIDJobs[imported.Path()]
 			if !ok {
-				return result, fmt.Errorf("package %s imports %s but couldn't find dependency", pkg.ImportPath, imported.Path())
+				return nil, fmt.Errorf("package %s imports %s but couldn't find dependency", pkg.ImportPath, imported.Path())
 			}
 			importedPackages = append(importedPackages, job)
 			actionIDDependencies = append(actionIDDependencies, job)
@@ -478,7 +508,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 					flags = append(flags, "-working-directory="+tmpdir)
 					if config.TrimPath() {
 						flags = append(flags,
-							"-ffile-prefix-map="+tmpdir+"="+config.CSourcePath(pkg.RecordedDir()),
+							compileopts.FilePrefixMap(tmpdir, config.CSourcePath(pkg.RecordedDir())),
 						)
 					}
 					if config.Options.PrintCommands != nil {
@@ -623,24 +653,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 				if err != nil {
 					return fmt.Errorf("failed to load bitcode file: %w", err)
 				}
-				// Resolve duplicate function definitions before linking.
-				// This can happen when a newer Go version adds a function
-				// body in a standard library package that was previously
-				// just a declaration provided by //go:linkname from the
-				// runtime. In that case, keep the existing (runtime)
-				// definition by weakening the new one's linkage so the
-				// LLVM linker discards it in favor of the existing one.
-				for fn := pkgMod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
-					if fn.IsDeclaration() {
-						continue
-					}
-					existing := mod.NamedFunction(fn.Name())
-					if existing.IsNil() || existing.IsDeclaration() {
-						continue
-					}
-					fn.SetLinkage(llvm.LinkOnceODRLinkage)
-				}
-				err = linker.LinkModule(pkgMod)
+				err = linkPackageModule(linker, mod, pkgMod)
 				if err != nil {
 					return fmt.Errorf("failed to link module: %w", err)
 				}
@@ -665,7 +678,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 			transform.AddStandardAttributes(llvmInitFn, config)
 			llvmInitFn.Param(0).SetName("context")
 			block := mod.Context().AddBasicBlock(llvmInitFn, "entry")
-			irbuilder := mod.Context().NewBuilder()
+			irbuilder := mod.NewBuilder()
 			defer irbuilder.Dispose()
 			irbuilder.SetInsertPointAtEnd(block)
 			if debugInitAll {
@@ -686,7 +699,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 			// non-exported functions by setting the visibility to hidden or
 			// (for thunks) to linkonce_odr linkage. Change the linkage here to
 			// internal to benefit much more from interprocedural optimizations.
-			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			for fn := range llvmutil.Functions(mod) {
 				if fn.Visibility() == llvm.HiddenVisibility {
 					fn.SetVisibility(llvm.DefaultVisibility)
 					fn.SetLinkage(llvm.InternalLinkage)
@@ -696,7 +709,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 			}
 
 			// Do the same for globals.
-			for global := mod.FirstGlobal(); !global.IsNil(); global = llvm.NextGlobal(global) {
+			for global := range llvmutil.Globals(mod) {
 				if global.Visibility() == llvm.HiddenVisibility {
 					global.SetVisibility(llvm.DefaultVisibility)
 					global.SetLinkage(llvm.InternalLinkage)
@@ -736,7 +749,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 
 	// Create the output directory, if needed
 	if err := os.MkdirAll(filepath.Dir(outpath), 0777); err != nil {
-		return result, err
+		return nil, err
 	}
 
 	// Check whether we only need to create an object file.
@@ -744,29 +757,37 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	outext := filepath.Ext(outpath)
 	if outext == ".o" || outext == ".bc" || outext == ".ll" {
 		// Run jobs to produce the LLVM module.
-		err := runJobs(programJob, config.Options.Semaphore)
+		err := runJobs(programJob, sema)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 		// Generate output.
 		switch outext {
 		case ".o":
 			llvmBuf, err := machine.EmitToMemoryBuffer(mod, llvm.ObjectFile)
 			if err != nil {
-				return result, err
+				return nil, err
 			}
 			defer llvmBuf.Dispose()
-			return result, os.WriteFile(outpath, llvmBuf.Bytes(), 0666)
+			err = os.WriteFile(outpath, llvmBuf.Bytes(), 0666)
+			if err != nil {
+				return nil, err
+			}
 		case ".bc":
 			buf := llvm.WriteThinLTOBitcodeToMemoryBuffer(mod)
 			defer buf.Dispose()
-			return result, os.WriteFile(outpath, buf.Bytes(), 0666)
+			if err := os.WriteFile(outpath, buf.Bytes(), 0666); err != nil {
+				return nil, err
+			}
 		case ".ll":
 			data := []byte(mod.String())
-			return result, os.WriteFile(outpath, data, 0666)
+			if err := os.WriteFile(outpath, data, 0666); err != nil {
+				return nil, err
+			}
 		default:
 			panic("unreachable")
 		}
+		return result, nil
 	}
 
 	// Act as a compiler driver, as we need to produce a complete executable.
@@ -807,18 +828,14 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 
 	if config.Options.BuildMode == "c-shared" {
 		if !strings.HasPrefix(config.Triple(), "wasm32-") {
-			return result, fmt.Errorf("buildmode c-shared is only supported on wasm at the moment")
+			return nil, fmt.Errorf("buildmode c-shared is only supported on wasm at the moment")
 		}
 		ldflags = append(ldflags, "--no-entry")
 	}
 
 	if config.Options.BuildMode == "wasi-legacy" {
 		if !strings.HasPrefix(config.Triple(), "wasm32-") {
-			return result, fmt.Errorf("buildmode wasi-legacy is only supported on wasm")
-		}
-
-		if config.Options.Scheduler != "none" {
-			return result, fmt.Errorf("buildmode wasi-legacy only supports scheduler=none")
+			return nil, fmt.Errorf("buildmode wasi-legacy is only supported on wasm")
 		}
 	}
 
@@ -827,7 +844,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	if config.Target.RTLib == "compiler-rt" {
 		job, unlock, err := libCompilerRT.load(config, tmpdir)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 		defer unlock()
 		linkerDependencies = append(linkerDependencies, job)
@@ -837,7 +854,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	if config.GC() == "boehm" {
 		job, unlock, err := BoehmGC.load(config, tmpdir)
 		if err != nil {
-			return BuildResult{}, err
+			return nil, err
 		}
 		defer unlock()
 		linkerDependencies = append(linkerDependencies, job)
@@ -932,7 +949,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 			ldflags = append(ldflags, "--strip-debug")
 		} else {
 			// Other linkers may have different flags.
-			return result, errors.New("cannot remove debug information: unknown linker: " + config.Target.Linker)
+			return nil, errors.New("cannot remove debug information: unknown linker: " + config.Target.Linker)
 		}
 	}
 
@@ -968,7 +985,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 				ldflags = append(ldflags, "--lto-O"+strconv.Itoa(speedLevel))
 				// LLD 15 embeds cache paths in OSO symbols, unlike LLD 16+.
 				// Fixed in LLD 16 by https://reviews.llvm.org/D131624.
-				if !config.TrimPath() || llvmutil.Version() >= 16 {
+				if !config.TrimPath() || llvm.VersionMajor >= 16 {
 					ldflags = append(ldflags, "-cache_path_lto", filepath.Join(cacheDir, "thinlto"))
 				}
 				if config.TrimPath() {
@@ -1087,7 +1104,7 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 			if witPackage != "" && witWorld != "" {
 
 				// wasm-tools component embed -w wasi:cli/command
-				// 		$$(tinygo env TINYGOROOT)/lib/wasi-cli/wit/ main.wasm -o embedded.wasm
+				// 		$$(tinygo env TINYGOROOT)/lib/wasi-libc/wasi/p2/wit/ main.wasm -o embedded.wasm
 				componentEmbedInputFile := result.Binary
 				result.Binary = result.Executable + ".wasm-component-embed"
 				args := []string{
@@ -1179,9 +1196,9 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 	// Run all jobs to compile and link the program.
 	// Do this now (instead of after elf-to-hex and similar conversions) as it
 	// is simpler and cannot be parallelized.
-	err = runJobs(linkJob, config.Options.Semaphore)
+	err = runJobs(linkJob, sema)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 
 	// Get an Intel .hex file or .bin file from the .elf file.
@@ -1195,32 +1212,32 @@ func Build(pkgName, outpath, tmpdir string, config *compileopts.Config) (BuildRe
 		result.Binary = filepath.Join(tmpdir, "main"+outext)
 		err := objcopy(result.Executable, result.Binary, outputBinaryFormat)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 	case "uf2":
 		// Get UF2 from the .elf file.
 		result.Binary = filepath.Join(tmpdir, "main"+outext)
 		err := convertELFFileToUF2File(result.Executable, result.Binary, config.Target.UF2FamilyID)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
-	case "esp32", "esp32-img", "esp32c3", "esp32s3", "esp32c6", "esp32h2", "esp8266":
+	case "esp32", "esp32-img", "esp32c3", "esp32s3", "esp32c6", "esp32h2", "esp32p4", "esp8266":
 		// Special format for the ESP family of chips (parsed by the ROM
 		// bootloader).
 		result.Binary = filepath.Join(tmpdir, "main"+outext)
 		err := makeESPFirmwareImage(result.Executable, result.Binary, outputBinaryFormat)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 	case "nrf-dfu":
 		// special format for nrfutil for Nordic chips
 		result.Binary = filepath.Join(tmpdir, "main"+outext)
 		err = makeDFUFirmwareImage(config.Options, result.Executable, result.Binary)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 	default:
-		return result, fmt.Errorf("unknown output binary format: %s", outputBinaryFormat)
+		return nil, fmt.Errorf("unknown output binary format: %s", outputBinaryFormat)
 	}
 
 	return result, nil
@@ -1361,10 +1378,57 @@ func createEmbedObjectFile(data, hexSum, sourceFile, sourceDir, tmpdir string, c
 	return outfile.Name(), outfile.Close()
 }
 
+// linkPackageModule links pkgMod into mod.
+//
+// Resolve duplicate function definitions before linking. This can happen when
+// a newer Go version adds a function body in a standard library package that
+// was previously just a declaration provided by //go:linkname from the
+// runtime. In that case, keep the existing (runtime) definition by weakening
+// the new one's linkage so the LLVM linker discards it in favor of the
+// existing one. Internal functions never clash, the linker renames them.
+func linkPackageModule(linker llvm.Linker, mod, pkgMod llvm.Module) error {
+	for fn := range llvmutil.Functions(pkgMod) {
+		if fn.IsDeclaration() || fn.Linkage() == llvm.InternalLinkage || fn.Linkage() == llvm.PrivateLinkage {
+			continue
+		}
+		existing := mod.NamedFunction(fn.Name())
+		if existing.IsNil() || existing.IsDeclaration() {
+			continue
+		}
+		fn.SetLinkage(llvm.LinkOnceODRLinkage)
+	}
+	attributes := make(map[string]llvmutil.FunctionUsageAttributes)
+	for fn := range llvmutil.Functions(pkgMod) {
+		attrs := llvmutil.ReadFunctionUsageAttributes(fn)
+		attrs = attrs.Merge(llvmutil.ReadFunctionUsageAttributes(mod.NamedFunction(fn.Name())))
+		if len(attrs) != 0 {
+			attributes[fn.Name()] = attrs
+		}
+	}
+	if err := linker.LinkModule(pkgMod); err != nil {
+		return err
+	}
+	for name, attrs := range attributes {
+		fn := mod.NamedFunction(name)
+		if fn.IsNil() {
+			continue
+		}
+		attrs.Apply(fn)
+	}
+	return nil
+}
+
 // optimizeProgram runs a series of optimizations and transformations that are
 // needed to convert a program to its final form. Some transformations are not
 // optional and must be run as the compiler expects them to run.
 func optimizeProgram(mod llvm.Module, config *compileopts.Config) error {
+	if _, speedLevel, _ := config.OptLevel(); speedLevel == 0 && slices.Contains(config.BuildTags(), "esp32") && slices.Contains(config.BuildTags(), "machine.psram") {
+		// The ESP32 PSRAM start-up must run from IRAM, which needs the inliner.
+		return errors.New("ESP32 PSRAM targets need -opt=1 or higher")
+	}
+	if err := transform.PrepareRuntimeStartup(mod); err != nil {
+		return err
+	}
 	err := interp.Run(mod, config.Options.InterpTimeout, config.Options.InterpMaxLoopIterations, config.DumpSSA())
 	if err != nil {
 		return err
@@ -1502,10 +1566,10 @@ func determineStackSizes(mod llvm.Module, executable string) ([]string, map[stri
 	var callsIndirectFunction []string
 	gowrappers := []string{}
 	gowrapperNames := make(map[string]string)
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+	for fn := range llvmutil.Functions(mod) {
 		// Determine which functions call a function pointer.
-		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
-			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+		for bb := range llvmutil.BasicBlocks(fn) {
+			for inst := range llvmutil.Instructions(bb) {
 				if inst.IsACallInst().IsNil() {
 					continue
 				}
@@ -1782,13 +1846,6 @@ func lock(path string) func() {
 	}
 
 	return func() { flock.Close() }
-}
-
-func b2u8(b bool) uint8 {
-	if b {
-		return 1
-	}
-	return 0
 }
 
 // moduleBuildInfo constructs the module build-info string embedded into the

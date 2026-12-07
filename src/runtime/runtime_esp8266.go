@@ -3,29 +3,11 @@
 package runtime
 
 import (
-	"device"
 	"device/esp"
-	"machine"
 	"unsafe"
 )
 
 var currentTime timeUnit = 0
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
-}
-
-func getchar() byte {
-	for machine.Serial.Buffered() == 0 {
-		Gosched()
-	}
-	v, _ := machine.Serial.ReadByte()
-	return v
-}
-
-func buffered() int {
-	return machine.Serial.Buffered()
-}
 
 // Write to the internal control bus (using I2C?).
 // Signature found here:
@@ -46,7 +28,7 @@ func main() {
 	rom_i2c_writeReg(103, 4, 2, 145)
 
 	// Initialize UART.
-	machine.InitSerial()
+	initStdio()
 
 	// Initialize timer. Bits:
 	//  ENABLE:   timer enable
@@ -115,12 +97,6 @@ func sleepTicks(d timeUnit) {
 	}
 }
 
-func exit(code int) {
-	abort()
-}
-
-func abort() {
-	for {
-		device.Asm("waiti 0")
-	}
+// sleepTicks busy-waits, so the ESP8266 needs no interrupt signal.
+func signalInterrupt() {
 }

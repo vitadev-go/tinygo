@@ -10,7 +10,7 @@ import (
 	"device/arm"
 	"device/sam"
 	"errors"
-	"internal/binary"
+	"internal/byteorder"
 
 	"runtime/interrupt"
 	"unsafe"
@@ -1691,7 +1691,6 @@ const (
 // once.
 type TCC sam.TCC_Type
 
-//go:inline
 func (tcc *TCC) timer() *sam.TCC_Type {
 	return (*sam.TCC_Type)(tcc)
 }
@@ -2191,7 +2190,7 @@ func (f flashBlockDevice) WriteAt(p []byte, off int64) (n int, err error) {
 	for j := 0; j < len(padded); j += int(f.WriteBlockSize()) {
 		// page buffer is 512 bytes long, but only 4 bytes can be written at once
 		for k := 0; k < int(f.WriteBlockSize()); k += 4 {
-			*(*uint32)(unsafe.Pointer(address + uintptr(k))) = binary.LittleEndian.Uint32(padded[j+k : j+k+4])
+			*(*uint32)(unsafe.Pointer(address + uintptr(k))) = byteorder.LEUint32(padded[j+k : j+k+4])
 		}
 
 		sam.NVMCTRL.SetADDR(uint32(address))
@@ -2311,52 +2310,4 @@ func checkFlashError() error {
 	}
 
 	return nil
-}
-
-// Watchdog provides access to the hardware watchdog available
-// in the SAMD51.
-var Watchdog = &watchdogImpl{}
-
-const (
-	// WatchdogMaxTimeout in milliseconds (16s)
-	WatchdogMaxTimeout = (16384 * 1000) / 1024 // CYC16384/1024kHz
-)
-
-type watchdogImpl struct{}
-
-// Configure the watchdog.
-//
-// This method should not be called after the watchdog is started and on
-// some platforms attempting to reconfigure after starting the watchdog
-// is explicitly forbidden / will not work.
-func (wd *watchdogImpl) Configure(config WatchdogConfig) error {
-	// 1.024kHz clock
-	cycles := int((int64(config.TimeoutMillis) * 1024) / 1000)
-
-	// period is expressed as a power-of-two, starting at 8 / 1024ths of a second
-	period := uint8(0)
-	cfgCycles := 8
-	for cfgCycles < cycles {
-		period++
-		cfgCycles <<= 1
-
-		if period >= 0xB {
-			break
-		}
-	}
-
-	sam.WDT.CONFIG.Set(period << sam.WDT_CONFIG_PER_Pos)
-
-	return nil
-}
-
-// Starts the watchdog.
-func (wd *watchdogImpl) Start() error {
-	sam.WDT.CTRLA.SetBits(sam.WDT_CTRLA_ENABLE)
-	return nil
-}
-
-// Update the watchdog, indicating that `source` is healthy.
-func (wd *watchdogImpl) Update() {
-	sam.WDT.CLEAR.Set(sam.WDT_CLEAR_CLEAR_KEY)
 }

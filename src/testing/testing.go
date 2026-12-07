@@ -38,6 +38,7 @@ var (
 	flagShuffle    string
 	flagCount      int
 	flagParallel   int
+	flagTimeout    time.Duration
 )
 
 var initRan bool
@@ -57,6 +58,7 @@ func Init() {
 
 	flag.IntVar(&flagCount, "test.count", 1, "run each test or benchmark `count` times")
 	flag.IntVar(&flagParallel, "test.parallel", runtime.NumCPU(), "run at most `n` tests in parallel")
+	flag.DurationVar(&flagTimeout, "test.timeout", 0, "panic test binary after duration `d` (default 0, timeout disabled)")
 
 	initBenchmarkFlags()
 }
@@ -86,6 +88,10 @@ type common struct {
 	tempDir    string
 	tempDirErr error
 	tempDirSeq int32
+
+	artifactDirOnce sync.Once
+	artifactDir     string
+	artifactDirErr  error
 
 	ctx       context.Context
 	cancelCtx context.CancelFunc
@@ -198,6 +204,7 @@ func fmtDuration(d time.Duration) string {
 
 // TB is the interface common to T and B.
 type TB interface {
+	ArtifactDir() string
 	Cleanup(func())
 	Context() context.Context
 	Error(args ...any)
@@ -384,6 +391,25 @@ func (c *common) Cleanup(f func()) {
 // that shut down on [context.Context.Done] before the test or benchmark completes.
 func (c *common) Context() context.Context {
 	return c.ctx
+}
+
+// ArtifactDir returns the same temporary directory on each call within a test
+// or benchmark. Cleanup removes it after that test and its subtests complete.
+func (c *common) ArtifactDir() string {
+	c.artifactDirOnce.Do(func() {
+		c.artifactDir, c.artifactDirErr = os.MkdirTemp("", "test-artifacts-")
+		if c.artifactDirErr == nil {
+			c.Cleanup(func() {
+				if err := os.RemoveAll(c.artifactDir); err != nil {
+					c.Errorf("ArtifactDir cleanup: %v", err)
+				}
+			})
+		}
+	})
+	if c.artifactDirErr != nil {
+		c.Fatalf("ArtifactDir: %v", c.artifactDirErr)
+	}
+	return c.artifactDir
 }
 
 // TempDir returns a temporary directory for the test to use.
@@ -750,8 +776,9 @@ func testingSynctestTest(t *T, f func(*T)) bool {
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	synctestT := T{
 		common: common{
-			output:    &logger{logToStdout: flagVerbose},
+			output:    t.output,
 			name:      t.name,
+			indent:    t.indent,
 			parent:    &t.common,
 			level:     t.level + 1,
 			ctx:       ctx,
@@ -840,9 +867,10 @@ type testContext struct {
 	parallelSem chan struct{}
 }
 
-func newTestContext(m *matcher) *testContext {
+func newTestContext(m *matcher, deadline time.Time) *testContext {
 	return &testContext{
 		match:       m,
+		deadline:    deadline,
 		parallelSem: make(chan struct{}, flagParallel),
 	}
 }
@@ -861,11 +889,29 @@ type M struct {
 	Tests      []InternalTest
 	Benchmarks []InternalBenchmark
 
-	deps testDeps
+	deps  testDeps
+	timer *time.Timer
 
 	// value to pass to os.Exit, the outer test func main
 	// harness calls os.Exit with this code. See #34129.
 	exitCode int
+}
+
+func (m *M) startAlarm() time.Time {
+	if flagTimeout <= 0 {
+		return time.Time{}
+	}
+	deadline := time.Now().Add(flagTimeout)
+	m.timer = time.AfterFunc(flagTimeout, func() {
+		panic(fmt.Sprintf("test timed out after %v", flagTimeout))
+	})
+	return deadline
+}
+
+func (m *M) stopAlarm() {
+	if m.timer != nil {
+		m.timer.Stop()
+	}
 }
 
 type testDeps interface {
@@ -915,7 +961,10 @@ func (m *M) Run() (code int) {
 		}
 	}
 
-	testRan, testOk := runTests(m.deps.MatchString, m.Tests)
+	deadline := m.startAlarm()
+	defer m.stopAlarm()
+
+	testRan, testOk := runTests(m.deps.MatchString, m.Tests, deadline)
 	if !testRan && *matchBenchmarks == "" {
 		fmt.Fprintln(os.Stderr, "testing: warning: no tests to run")
 	}
@@ -929,11 +978,11 @@ func (m *M) Run() (code int) {
 	return
 }
 
-func runTests(matchString func(pat, str string) (bool, error), tests []InternalTest) (ran, ok bool) {
+func runTests(matchString func(pat, str string) (bool, error), tests []InternalTest, deadline time.Time) (ran, ok bool) {
 	ok = true
 
 	for i := 0; i < flagCount; i++ {
-		ctx := newTestContext(newMatcher(matchString, flagRunRegexp, "-test.run", flagSkipRegexp))
+		ctx := newTestContext(newMatcher(matchString, flagRunRegexp, "-test.run", flagSkipRegexp), deadline)
 		runCtx, cancelCtx := context.WithCancel(context.Background())
 		t := &T{
 			common: common{
@@ -958,12 +1007,16 @@ func runTests(matchString func(pat, str string) (bool, error), tests []InternalT
 }
 
 func (t *T) report() {
+	failed := t.Failed()
+	if failed && t.parent != nil {
+		t.parent.Fail()
+	}
+	if t.isSynctest {
+		return
+	}
 	dstr := fmtDuration(t.duration)
 	format := t.indent + "--- %s: %s (%s)\n"
-	if t.Failed() {
-		if t.parent != nil {
-			t.parent.Fail()
-		}
+	if failed {
 		t.flushToParent(t.name, format, "FAIL", t.name, dstr)
 	} else if flagVerbose {
 		if t.Skipped() {

@@ -1,6 +1,9 @@
 package main
 
-import "unsafe"
+import (
+	"reflect"
+	"unsafe"
+)
 
 type MySlice [32]byte
 
@@ -25,6 +28,7 @@ func main() {
 
 	// creating a slice of uncommon base type
 	assert(len(make([]struct{}, makeInt(4))) == 4)
+	assert(reflect.SliceOf(reflect.TypeOf(MySlice{})).Kind() == reflect.Slice)
 
 	// creating a slice with uncommon len, cap types
 	assert(len(make([]int, makeInt(2), makeInt(3))) == 2)
@@ -114,21 +118,21 @@ func main() {
 	// append
 	var grow []int
 	println("slice is nil?", grow == nil, nil == grow)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 	grow = append(grow, 42)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 	grow = append(grow, -1, -2)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 	grow = append(grow, foo...)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 	grow = append(grow)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 	grow = append(grow, grow...)
-	printslice("grow", grow)
+	printgrown("grow", grow)
 
 	// append string to []bytes
 	bytes := append([]byte{1, 2, 3}, "foo"...)
-	print("bytes: len=", len(bytes), " cap=", cap(bytes), " data:")
+	print("bytes: len=", len(bytes), " cap>=len=", cap(bytes) >= len(bytes), " data:")
 	for _, n := range bytes {
 		print(" ", n)
 	}
@@ -153,6 +157,13 @@ func main() {
 	slice3[0] = 9
 	slice3[1] = 15
 	println("unsafe.Slice array:", len(slice3), cap(slice3), slice3[0], slice3[1], slice3[2])
+
+	var zero struct{}
+	zeroSlice := unsafe.Slice(&zero, 40000)
+	reflected := reflect.SliceAt(reflect.TypeOf(zero), unsafe.Pointer(&zero), len(zeroSlice))
+	assert(reflected.Len() == len(zeroSlice))
+	assert(reflected.Cap() == cap(zeroSlice))
+	assert(!reflected.IsNil())
 
 	// Verify the fix in https://github.com/tinygo-org/tinygo/pull/119
 	var unnamed [32]byte
@@ -308,4 +319,14 @@ func makeMyUint8(x myUint8) myUint8 { return x }
 
 func addInt(ptr *int, index uintptr) *int {
 	return (*int)(unsafe.Add(unsafe.Pointer(ptr), unsafe.Sizeof(int(1))*index))
+}
+
+// printgrown prints a slice that append grew. Its capacity depends on the
+// allocator, and Go only promises that it holds the slice.
+func printgrown(name string, s []int) {
+	print(name, ": len=", len(s), " cap>=len=", cap(s) >= len(s), " data:")
+	for _, n := range s {
+		print(" ", n)
+	}
+	println()
 }

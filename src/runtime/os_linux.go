@@ -1,4 +1,4 @@
-//go:build linux && !baremetal && !nintendoswitch && !wasip1 && !wasm_unknown && !wasip2
+//go:build !baremetal && !nintendoswitch && !wasm_unknown && !wasip2
 
 package runtime
 
@@ -6,6 +6,7 @@ package runtime
 // to be Linux, like baremetal systems).
 
 import (
+	"internal/byteorder"
 	"unsafe"
 )
 
@@ -47,13 +48,32 @@ func syscall_Getpagesize() int {
 	return libc_getpagesize()
 }
 
-func hardwareRand() (n uint64, ok bool) {
+func osRand() (n uint64, ok bool) {
 	read := libc_getrandom(unsafe.Pointer(&n), 8, 0)
 	if read != 8 {
 		return 0, false
 	}
 	return n, true
 }
+
+// startupRand reads the 16 random bytes the kernel passes in AT_RANDOM.
+//
+//go:noheap
+func startupRand() (uint64, bool) {
+	b := libc_getauxval(_AT_RANDOM)
+	if b == nil {
+		return 0, false
+	}
+	return byteorder.LEUint64(b[:8]), true
+}
+
+// AT_RANDOM from include/uapi/linux/auxvec.h, see getauxval(3).
+const _AT_RANDOM = 25
+
+// unsigned long getauxval(unsigned long type);
+//
+//export getauxval
+func libc_getauxval(typ uintptr) *[16]byte
 
 // ssize_t getrandom(void buf[.buflen], size_t buflen, unsigned int flags);
 //

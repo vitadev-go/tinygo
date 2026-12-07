@@ -6,7 +6,14 @@
 	"features": "+32bit,+a,+c,+m,+zaamo,+zalrsc,+zmmul,-relax",
 	"build-tags": [
 		"esp32c6",
-		"esp"
+		"esp",
+		"machine.uart",
+		"machine.spi",
+		"machine.i2c",
+		"machine.watchdog",
+		"machine.flash",
+		"machine.i2s",
+		"espradio"
 	],
 	"serial": "usb",
 	"rtlib": "compiler-rt",

@@ -12,13 +12,7 @@ import (
 )
 
 func init() {
-	machine.InitSerial()
-}
-
-func abort() {
-	for {
-		riscv.Asm("wfi")
-	}
+	initStdio()
 }
 
 // interruptInit initializes the interrupt controller.

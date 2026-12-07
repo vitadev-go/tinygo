@@ -28,6 +28,11 @@ func currentCPU() uint32
 // NumCores returns number of cores available on the device.
 func NumCores() int { return 2 }
 
+// CPUFrequency returns the CPU frequency set by the runtime at boot.
+func CPUFrequency() uint32 {
+	return 240e6 // 240MHz
+}
+
 // GetCPUFrequency returns the current CPU frequency of the chip.
 func GetCPUFrequency() (uint32, error) {
 	switch esp.SYSTEM.GetSYSCLK_CONF_SOC_CLK_SEL() {
@@ -73,10 +78,6 @@ func SetCPUFrequency(frequency uint32) error {
 	}
 	return errors.New("machine: Unsupported CPU frequency selected. Supported: 80, 160, 240 MHz")
 }
-
-var (
-	ErrInvalidSPIBus = errors.New("machine: invalid SPI bus")
-)
 
 const (
 	PinOutput PinMode = iota
@@ -205,7 +206,7 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 	}
 
 	// Set configuration
-	ioRegister := p.ioMuxReg()
+	ioRegister := p.mux()
 	ioRegister.Set(ioConfig)
 
 	switch config.Mode {
@@ -238,9 +239,9 @@ func (p Pin) configure(config PinConfig, signal uint32) {
 	}
 }
 
-// ioMuxReg returns the IO_MUX_n_REG register used for configuring the io mux for
-// this pin
-func (p Pin) ioMuxReg() *volatile.Register32 {
+// mux returns the I/O mux configuration register corresponding to the given
+// GPIO pin.
+func (p Pin) mux() *volatile.Register32 {
 	return (*volatile.Register32)(unsafe.Add(unsafe.Pointer(&esp.IO_MUX.GPIO0), uintptr(p)*4))
 }
 
@@ -411,42 +412,6 @@ func setupPinInterrupt() error {
 	}).Enable()
 }
 
-var DefaultUART = UART0
-
-var (
-	UART0  = &_UART0
-	_UART0 = UART{Bus: esp.UART0, Buffer: NewRingBuffer()}
-	UART1  = &_UART1
-	_UART1 = UART{Bus: esp.UART1, Buffer: NewRingBuffer()}
-	UART2  = &_UART2
-	_UART2 = UART{Bus: esp.UART2, Buffer: NewRingBuffer()}
-)
-
-type UART struct {
-	Bus    *esp.UART_Type
-	Buffer *RingBuffer
-}
-
-func (uart *UART) Configure(config UARTConfig) {
-	if config.BaudRate == 0 {
-		config.BaudRate = 115200
-	}
-	// Crystal clock source is selected by default
-	uart.Bus.CLKDIV.Set(xtalClock / config.BaudRate)
-}
-
-func (uart *UART) writeByte(b byte) error {
-	for (uart.Bus.STATUS.Get()>>16)&0xff >= 128 {
-		// Read UART_TXFIFO_CNT from the status register, which indicates how
-		// many bytes there are in the transmit buffer. Wait until there are
-		// less than 128 bytes in this buffer (the default buffer size).
-	}
-	uart.Bus.FIFO.Set(uint32(b))
-	return nil
-}
-
-func (uart *UART) flush() {}
-
 // GetRNG returns 32-bit random numbers using the ESP32-S3 true random number generator,
 // Random numbers are generated based on the thermal noise in the system and the
 // asynchronous clock mismatch.
@@ -518,4 +483,9 @@ func ReadTemperature() int32 {
 	//   T_celsius     = (4386 * raw - 205200) / 10000
 	//   T_millicelsius = (4386 * raw - 205200) / 10
 	return (4386*raw - 205200) / 10
+}
+
+// ResetReasonRaw returns the chip specific reset code.
+func ResetReasonRaw() uint32 {
+	return esp.RTC_CNTL.GetRESET_STATE_RESET_CAUSE_PROCPU()
 }

@@ -41,7 +41,7 @@ func ticksToNanoseconds(t timeUnit) int64 {
 	if frequency == 0 {
 		return int64(t)
 	}
-	return int64(t) * 1000000000 / frequency
+	return int64(t)/frequency*1000000000 + int64(t)%frequency*1000000000/frequency
 }
 
 func sleepTicks(d timeUnit) {
@@ -52,15 +52,6 @@ func sleepTicks(d timeUnit) {
 	for ticks() < end {
 		uefi.CpuPause()
 	}
-}
-
-func putchar(c byte) {
-	if c == '\n' {
-		buf := [2]uefi.CHAR16{uefi.CHAR16('\r'), 0}
-		uefi.ST().ConOut.OutputString(&buf[0])
-	}
-	buf := [2]uefi.CHAR16{uefi.CHAR16(c), 0}
-	uefi.ST().ConOut.OutputString(&buf[0])
 }
 
 func exit(code int) {
@@ -122,14 +113,6 @@ func waitForEvents() {
 //go:noinline
 func runMain() {
 	run()
-}
-
-func buffered() int {
-	return 0
-}
-
-func getchar() byte {
-	return 0
 }
 
 //export efi_main

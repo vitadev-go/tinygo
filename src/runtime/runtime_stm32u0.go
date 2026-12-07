@@ -5,10 +5,6 @@ package runtime
 import "machine"
 
 func init() {
-	machine.InitSerial()
+	initStdio()
 	initTickTimer(&machine.TIM16)
-}
-
-func putchar(c byte) {
-	machine.Serial.WriteByte(c)
 }

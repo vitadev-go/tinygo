@@ -15,12 +15,10 @@ type _interface struct {
 	value    unsafe.Pointer
 }
 
-//go:inline
 func composeInterface(typecode, value unsafe.Pointer) _interface {
 	return _interface{typecode, value}
 }
 
-//go:inline
 func decomposeInterface(i _interface) (unsafe.Pointer, unsafe.Pointer) {
 	return i.typecode, i.value
 }
@@ -80,7 +78,7 @@ func reflectValueEqual(x, y reflectlite.Value) bool {
 		return true
 	case reflectlite.Struct:
 		for i := 0; i < x.NumField(); i++ {
-			if x.RawType().Field(i).Name == "_" {
+			if reflectlite.StructFieldName(x.RawType(), i) == "_" {
 				continue
 			}
 			if !reflectValueEqual(x.Field(i), y.Field(i)) {
